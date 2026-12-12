@@ -95,8 +95,12 @@ export function claimFirstRunAdminPasscode(passcode: string): { ok: true } | { o
   if (readStoredAdminHash()) {
     return { ok: false, error: 'Администратор уже настроен. Используйте вход по паролю.' };
   }
-  if (passcode.length < 8 || passcode.length > 128) {
-    return { ok: false, error: 'Пароль должен содержать от 8 до 128 символов.' };
+  const trimmed = passcode.trim();
+  if (passcode.length < 8 || passcode.length > 128 || trimmed.length < 8) {
+    return { ok: false, error: 'Пароль должен содержать от 8 до 128 символов и не состоять из пробелов.' };
+  }
+  if (/^(.)\1+$/.test(trimmed)) {
+    return { ok: false, error: 'Пароль слишком простой: используйте разные символы.' };
   }
 
   ensureDataDir();
@@ -237,6 +241,15 @@ export function securityHeadersMiddleware(_req: Request, res: Response, next: Ne
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   res.setHeader('X-DNS-Prefetch-Control', 'off');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+  const isProd = process.env.NODE_ENV === 'production';
+  const scriptPolicy = isProd
+    ? "script-src 'self' https://telegram.org"
+    : "script-src 'self' 'unsafe-inline' https://telegram.org";
+  res.setHeader(
+    'Content-Security-Policy',
+    `default-src 'self'; ${scriptPolicy}; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'`
+  );
   next();
 }
 
@@ -263,11 +276,9 @@ export function createRateLimiter(options: {
   }, Math.max(options.windowMs, 60_000)).unref();
 
   return (req: Request, res: Response, next: NextFunction): void => {
-    const forwarded = req.headers['x-forwarded-for'];
-    const rawIp =
-      typeof forwarded === 'string'
-        ? forwarded.split(',')[0].trim()
-        : req.ip || req.socket.remoteAddress || 'unknown';
+    // Use Express req.ip (derived from trusted proxy hop when trust proxy = 1)
+    // rather than raw client-spoofable X-Forwarded-For leftmost entries.
+    const rawIp = req.ip || req.socket.remoteAddress || 'unknown';
     const key = rawIp.slice(0, 64);
 
     const now = Date.now();
@@ -347,7 +358,12 @@ export function verifyTelegramInitData(
 
   const authDateSec = Number.parseInt(params.get('auth_date') || '0', 10);
   const nowSec = Math.floor(Date.now() / 1000);
-  if (!Number.isFinite(authDateSec) || nowSec - authDateSec > 86_400) {
+  if (
+    !Number.isFinite(authDateSec) ||
+    authDateSec <= 0 ||
+    authDateSec > nowSec + 60 ||
+    nowSec - authDateSec > 86_400
+  ) {
     return { valid: false, reason: 'expired_auth_date' };
   }
 

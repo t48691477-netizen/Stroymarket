@@ -50,9 +50,18 @@ export interface ProductsResponse {
   totalPages: number;
 }
 
+export type CartItemSource = 'miniapp' | 'chat' | 'both';
+
 export interface CartItem {
   product: Product;
   quantity: number;
+  addedVia?: CartItemSource;
+}
+
+export interface ServerCartResponse {
+  items: CartItem[];
+  totalUnits: number;
+  totalAmount: number;
 }
 
 export type OrderSource = 'telegram_bot' | 'telegram_webapp' | 'miniapp_preview' | 'simulator';

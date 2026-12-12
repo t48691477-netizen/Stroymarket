@@ -12,8 +12,8 @@
 
   body {
     font-family: var(--font-sans);
-    background-color: #F7F6F2;
-    color: #14181F;
+    background-color: #FFFFFF;
+    color: #1D222B;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
@@ -23,7 +23,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Custom thin scrollbars for category rail & chat container */
+/* Custom thin scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -32,9 +32,9 @@
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #D5D2CA;
+  background: #D1D5DB;
   border-radius: 3px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #B8B4AA;
+  background: #9CA3AF;
 }

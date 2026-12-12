@@ -21,10 +21,15 @@ import {
 } from './server/security.ts';
 import { createStoreOrder, listOrders, updateOrderStatus } from './server/store.ts';
 import {
+  clearSessionCart,
   enablePollingMode,
   enableWebhookMode,
   getBotConnectionStatus,
+  getSessionCartSnapshot,
+  getSimulatorHistory,
   getWebhookSecret,
+  mutateSessionCartItem,
+  normalizeSimSessionKey,
   notifyTelegramMiniAppOrder,
   processTelegramUpdate,
   simulateBotStep,
@@ -61,6 +66,11 @@ async function bootstrapServer() {
     windowMs: 60_000,
     maxRequests: 20,
     label: 'orders',
+  });
+  const simulatorLimiter = createRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 60,
+    label: 'simulator',
   });
 
   app.use('/api', generalApiLimiter);
@@ -112,6 +122,75 @@ async function bootstrapServer() {
       pageSize,
     });
     res.json(result);
+  });
+
+  // ========================================================================
+  // Unified Cart Synchronization (Mini App <-> Bot Chat)
+  // ========================================================================
+  const resolveCartSessionKey = (
+    body: Record<string, unknown> | undefined
+  ): { ok: true; sessionKey: string } | { ok: false; status: number; error: string } => {
+    const initData = typeof body?.telegramInitData === 'string' ? body.telegramInitData : '';
+    if (initData) {
+      const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+      const verified = verifyTelegramInitData(initData, botToken);
+      if (!verified.valid || !verified.user?.id) {
+        return {
+          ok: false,
+          status: 401,
+          error: 'Ошибка проверки подписи Telegram Mini App.',
+        };
+      }
+      return { ok: true, sessionKey: `tg:${verified.user.id}` };
+    }
+
+    const simId = typeof body?.sessionId === 'string' ? body.sessionId : 'default';
+    return { ok: true, sessionKey: normalizeSimSessionKey(simId) };
+  };
+
+  app.post('/api/cart/read', (req, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const resolved = resolveCartSessionKey(body);
+    if (!resolved.ok) {
+      res.status(resolved.status).json({ error: resolved.error });
+      return;
+    }
+    res.json(getSessionCartSnapshot(resolved.sessionKey));
+  });
+
+  app.post('/api/cart/item', (req, res) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ error: 'Некорректные данные корзины.' });
+      return;
+    }
+    const resolved = resolveCartSessionKey(body);
+    if (!resolved.ok) {
+      res.status(resolved.status).json({ error: resolved.error });
+      return;
+    }
+
+    const code = typeof body.code === 'string' ? body.code : '';
+    const delta = typeof body.delta === 'number' ? body.delta : undefined;
+    const quantity = typeof body.quantity === 'number' ? body.quantity : undefined;
+    const via = body.via === 'chat' ? 'chat' : 'miniapp';
+
+    const result = mutateSessionCartItem(resolved.sessionKey, code, { delta, quantity }, via);
+    if (!result.ok) {
+      res.status(400).json({ error: result.error });
+      return;
+    }
+    res.json(result.cart);
+  });
+
+  app.post('/api/cart/clear', (req, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const resolved = resolveCartSessionKey(body);
+    if (!resolved.ok) {
+      res.status(resolved.status).json({ error: resolved.error });
+      return;
+    }
+    res.json(clearSessionCart(resolved.sessionKey));
   });
 
   // Mini App Order Endpoint (with cryptographic HMAC-SHA256 initData verification)
@@ -166,9 +245,12 @@ async function bootstrapServer() {
       return;
     }
 
-    // Send receipt message directly into Telegram chat if ordered via verified Mini App
+    // Clear the synced session cart (both Telegram chat & simulator session)
     if (telegramVerified && telegramUserId) {
+      clearSessionCart(`tg:${telegramUserId}`);
       void notifyTelegramMiniAppOrder(result.order);
+    } else if (typeof body.sessionId === 'string' && body.sessionId) {
+      clearSessionCart(normalizeSimSessionKey(body.sessionId));
     }
 
     res.status(201).json({ order: result.order });
@@ -177,7 +259,13 @@ async function bootstrapServer() {
   // ========================================================================
   // Interactive Bot Simulator & Telegram Webhook Endpoint
   // ========================================================================
-  app.post('/api/bot/simulate', async (req, res) => {
+  app.post('/api/bot/history', simulatorLimiter, (req, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const sessionId = typeof body.sessionId === 'string' ? body.sessionId : 'default';
+    res.json(getSimulatorHistory(sessionId));
+  });
+
+  app.post('/api/bot/simulate', simulatorLimiter, async (req, res) => {
     const body = req.body as Record<string, unknown> | undefined;
     if (!body || typeof body !== 'object') {
       res.status(400).json({ error: 'Некорректные параметры симулятора.' });

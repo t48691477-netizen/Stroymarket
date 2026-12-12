@@ -1,70 +1,216 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type {
   BotConnectionStatus,
   BotInlineButton,
   BotMessagePayload,
   BotSimulateResponse,
+  CartItem,
+  CartItemSource,
   OrderDeliveryMethod,
   OrderSource,
   OrderStatus,
   Product,
+  ServerCartResponse,
   StoreOrder,
 } from '../shared/types.ts';
 import { getCatalog, TARGET_CATEGORIES } from './catalog.ts';
-import { recordSecurityEvent, sanitizePhone, sanitizeText } from './security.ts';
-import { createStoreOrder, listOrdersByTelegramUser } from './store.ts';
+import { isValidSkuCode, recordSecurityEvent, sanitizeText } from './security.ts';
+import { listOrdersByTelegramUser } from './store.ts';
 
 interface BotSession {
   cart: Map<string, number>;
-  checkoutStep: 'none' | 'delivery_method' | 'contact' | 'address';
+  cartSources: Map<string, CartItemSource>;
   deliveryMethod: OrderDeliveryMethod;
   customerName: string;
   phone: string;
-  lastSearchQuery: string;
-  inStockOnly: boolean;
   lastSeenAt: number;
   simHistory: BotMessagePayload[];
   lastHitTimestamps: number[];
 }
 
-const sessions = new Map<string, BotSession>();
+const tgSessions = new Map<string, BotSession>();
+const simSessions = new Map<string, BotSession>();
 const MAX_SESSIONS = 1000;
 
+const DATA_DIR = path.resolve(process.cwd(), '.data');
+const SESSIONS_FILE = path.resolve(DATA_DIR, 'sessions.json');
+let sessionsLoaded = false;
+let persistTimer: ReturnType<typeof setTimeout> | null = null;
+
+interface SerializedSession {
+  cart: Array<[string, number]>;
+  cartSources: Array<[string, CartItemSource]>;
+  deliveryMethod: OrderDeliveryMethod;
+  customerName: string;
+  phone: string;
+  lastSeenAt: number;
+  simHistory: BotMessagePayload[];
+}
+
+function serializePool(pool: Map<string, BotSession>): Record<string, SerializedSession> {
+  const out: Record<string, SerializedSession> = {};
+  for (const [k, s] of pool.entries()) {
+    out[k] = {
+      cart: Array.from(s.cart.entries()),
+      cartSources: Array.from(s.cartSources.entries()),
+      deliveryMethod: s.deliveryMethod,
+      customerName: s.customerName,
+      phone: s.phone,
+      lastSeenAt: s.lastSeenAt,
+      simHistory: s.simHistory.slice(-24),
+    };
+  }
+  return out;
+}
+
+function hydratePool(
+  raw: Record<string, Partial<SerializedSession>> | undefined,
+  target: Map<string, BotSession>
+): void {
+  if (!raw || typeof raw !== 'object') return;
+  for (const [key, item] of Object.entries(raw)) {
+    if (!item || typeof item !== 'object') continue;
+    const cart = new Map<string, number>();
+    if (Array.isArray(item.cart)) {
+      for (const entry of item.cart) {
+        if (
+          Array.isArray(entry) &&
+          typeof entry[0] === 'string' &&
+          typeof entry[1] === 'number' &&
+          entry[1] > 0
+        ) {
+          cart.set(entry[0], Math.min(Math.trunc(entry[1]), 500));
+        }
+      }
+    }
+    const cartSources = new Map<string, CartItemSource>();
+    if (Array.isArray(item.cartSources)) {
+      for (const entry of item.cartSources) {
+        if (
+          Array.isArray(entry) &&
+          typeof entry[0] === 'string' &&
+          (entry[1] === 'miniapp' || entry[1] === 'chat' || entry[1] === 'both')
+        ) {
+          cartSources.set(entry[0], entry[1]);
+        }
+      }
+    }
+    target.set(key, {
+      cart,
+      cartSources,
+      deliveryMethod: item.deliveryMethod === 'delivery' ? 'delivery' : 'pickup',
+      customerName: typeof item.customerName === 'string' ? item.customerName : '',
+      phone: typeof item.phone === 'string' ? item.phone : '',
+      lastSeenAt: typeof item.lastSeenAt === 'number' ? item.lastSeenAt : Date.now(),
+      simHistory: Array.isArray(item.simHistory) ? item.simHistory.slice(-24) : [],
+      lastHitTimestamps: [],
+    });
+  }
+}
+
+function ensureSessionsLoaded(): void {
+  if (sessionsLoaded) return;
+  sessionsLoaded = true;
+  try {
+    if (!fs.existsSync(SESSIONS_FILE)) return;
+    const parsed = JSON.parse(fs.readFileSync(SESSIONS_FILE, 'utf8')) as {
+      tg?: Record<string, Partial<SerializedSession>>;
+      sim?: Record<string, Partial<SerializedSession>>;
+    };
+    hydratePool(parsed.tg, tgSessions);
+    hydratePool(parsed.sim, simSessions);
+  } catch {
+    // Start cleanly if file does not exist or is malformed
+  }
+}
+
+function persistSessionsNow(): void {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+    }
+    const payload = JSON.stringify({
+      tg: serializePool(tgSessions),
+      sim: serializePool(simSessions),
+    });
+    const tmpFile = `${SESSIONS_FILE}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpFile, payload, { mode: 0o600 });
+    fs.renameSync(tmpFile, SESSIONS_FILE);
+  } catch {
+    // Ignore transient disk write errors
+  }
+}
+
+function schedulePersistSessions(): void {
+  if (persistTimer) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    persistSessionsNow();
+  }, 100);
+  persistTimer.unref();
+}
+
 function getOrCreateSession(sessionKey: string): BotSession {
-  const existing = sessions.get(sessionKey);
+  ensureSessionsLoaded();
+  const isSim = sessionKey.startsWith('sim:');
+  const pool = isSim ? simSessions : tgSessions;
+  const existing = pool.get(sessionKey);
   if (existing) {
     existing.lastSeenAt = Date.now();
     return existing;
   }
 
-  if (sessions.size >= MAX_SESSIONS) {
+  if (pool.size >= MAX_SESSIONS) {
     let oldestKey: string | null = null;
     let oldestTime = Infinity;
-    for (const [k, v] of sessions.entries()) {
+    for (const [k, v] of pool.entries()) {
       if (v.lastSeenAt < oldestTime) {
         oldestTime = v.lastSeenAt;
         oldestKey = k;
       }
     }
     if (oldestKey) {
-      sessions.delete(oldestKey);
+      pool.delete(oldestKey);
     }
   }
 
   const created: BotSession = {
     cart: new Map<string, number>(),
-    checkoutStep: 'none',
+    cartSources: new Map<string, CartItemSource>(),
     deliveryMethod: 'pickup',
     customerName: '',
     phone: '',
-    lastSearchQuery: '',
-    inStockOnly: false,
     lastSeenAt: Date.now(),
     simHistory: [],
     lastHitTimestamps: [],
   };
-  sessions.set(sessionKey, created);
+  pool.set(sessionKey, created);
   return created;
+}
+
+function setCartItemQuantity(
+  session: BotSession,
+  code: string,
+  nextQty: number,
+  via: 'miniapp' | 'chat'
+): void {
+  const clamped = Math.min(Math.max(Math.trunc(nextQty), 0), 500);
+  if (clamped <= 0) {
+    session.cart.delete(code);
+    session.cartSources.delete(code);
+    schedulePersistSessions();
+    return;
+  }
+  session.cart.set(code, clamped);
+  const prevSource = session.cartSources.get(code);
+  if (!prevSource) {
+    session.cartSources.set(code, via);
+  } else if (prevSource !== via && prevSource !== 'both') {
+    session.cartSources.set(code, 'both');
+  }
+  schedulePersistSessions();
 }
 
 function checkSessionFlood(session: BotSession): boolean {
@@ -136,13 +282,17 @@ function getAppUrl(): string | undefined {
   return undefined;
 }
 
-function getMiniAppUrl(categorySlug?: string): string | undefined {
+function getMiniAppUrl(categorySlug?: string, view?: 'cart'): string | undefined {
   const base = getAppUrl();
   if (!base) return undefined;
+  const params = new URLSearchParams({ miniapp: '1' });
   if (categorySlug) {
-    return `${base}/?miniapp=1&cat=${encodeURIComponent(categorySlug)}`;
+    params.set('cat', categorySlug);
   }
-  return `${base}/?miniapp=1`;
+  if (view === 'cart') {
+    params.set('view', 'cart');
+  }
+  return `${base}/?${params.toString()}`;
 }
 
 interface BotReply {
@@ -158,436 +308,109 @@ function buildMainMenuReply(session: BotSession): BotReply {
   const { products, categories } = getCatalog();
   const { count, total } = getCartTotals(session);
   const miniAppUrl = getMiniAppUrl();
+  const miniAppCartUrl = getMiniAppUrl(undefined, 'cart');
 
   const textPlain = [
     'СтройМаг 41КМ — магазин стройматериалов',
     '',
-    `В каталоге ${products.length.toLocaleString('ru-RU')} товаров в ${categories.length} категориях: смеси, тепло- и шумоизоляция, затирки, клеи, профиль и инструмент.`,
+    `В каталоге Mini App ${products.length.toLocaleString('ru-RU')} товаров в ${categories.length} категориях: смеси, тепло- и шумоизоляция, затирки, клеи, профиль и инструмент.`,
     '',
     count > 0
-      ? `В корзине: ${count} шт. на сумму ${formatPrice(total)} ₽`
-      : 'Смотрите каталог прямо в чате или откройте удобный Mini App каталог.',
+      ? `В корзине Mini App: ${count} шт. на сумму ${formatPrice(total)} ₽`
+      : 'Каталог и корзина работают в интерактивном Mini App без регистрации.',
   ].join('\n');
 
   const textHtml = [
     '<b>СтройМаг 41КМ — магазин стройматериалов</b>',
     '',
-    `В каталоге <b>${products.length.toLocaleString('ru-RU')}</b> товаров в <b>${categories.length}</b> категориях: сухие смеси, изоляция, затирки, клеи, профиль и инструмент.`,
+    `В каталоге Mini App <b>${products.length.toLocaleString('ru-RU')}</b> товаров в <b>${categories.length}</b> категориях: сухие смеси, изоляция, затирки, клеи, профиль и инструмент.`,
     '',
     count > 0
-      ? `🛒 В корзине: <b>${count} шт.</b> на сумму <b>${formatPrice(total)} ₽</b>`
-      : 'Выбирайте товары прямо в чате или откройте интерактивный Mini App каталог.',
+      ? `🛒 В корзине Mini App: <b>${count} шт.</b> на сумму <b>${formatPrice(total)} ₽</b>`
+      : 'Каталог и корзина доступны в Mini App — открывайте кнопкой ниже.',
   ].join('\n');
 
   const keyboard: BotInlineButton[][] = [];
 
   if (miniAppUrl) {
-    keyboard.push([{ text: '📱 Открыть Mini App каталог', webAppUrl: miniAppUrl }]);
+    keyboard.push([{ text: '📱 Открыть каталог в Mini App', webAppUrl: miniAppUrl }]);
+  }
+  if (miniAppCartUrl) {
+    keyboard.push([
+      {
+        text: count > 0 ? `🛒 Корзина Mini App (${count} · ${formatPrice(total)} ₽)` : '🛒 Корзина Mini App',
+        webAppUrl: miniAppCartUrl,
+      },
+    ]);
   }
 
   keyboard.push([
-    { text: `📦 Каталог в чате (${categories.length} категорий)`, callbackData: 'cats:0' },
-  ]);
-  keyboard.push([
-    { text: '🔍 Поиск товара', callbackData: 'search_hint' },
-    { text: count > 0 ? `🛒 Корзина (${count})` : '🛒 Корзина', callbackData: 'cart' },
-  ]);
-  keyboard.push([
     { text: '📋 Мои заказы', callbackData: 'orders' },
-    { text: '📍 Доставка и защита', callbackData: 'info' },
+    { text: '📍 Контакты и доставка', callbackData: 'info' },
   ]);
 
   return { textHtml, textPlain, keyboard };
 }
 
-function buildCategoriesReply(pageIndex: number): BotReply {
-  const { categories } = getCatalog();
-  const perPage = 5;
-  const totalPages = Math.max(Math.ceil(categories.length / perPage), 1);
-  const page = Math.min(Math.max(pageIndex, 0), totalPages - 1);
-  const slice = categories.slice(page * perPage, page * perPage + perPage);
+function buildMiniAppRedirectReply(session: BotSession): BotReply {
+  const { count, total } = getCartTotals(session);
   const miniAppUrl = getMiniAppUrl();
-
-  const linesPlain = [
-    `Каталог в чате (стр. ${page + 1} из ${totalPages}):`,
-    '',
-    ...slice.map(
-      (c, idx) =>
-        `${page * perPage + idx + 1}. ${c.name} — ${c.totalCount} тов. (в наличии ${c.inStockCount})`
-    ),
-  ];
-
-  const linesHtml = [
-    `<b>📦 Каталог в чате</b> (стр. ${page + 1} из ${totalPages})`,
-    '',
-    ...slice.map(
-      (c, idx) =>
-        `${page * perPage + idx + 1}. ${escapeHtml(c.name)} — <b>${c.totalCount}</b> тов.`
-    ),
-  ];
-
-  const keyboard: BotInlineButton[][] = slice.map((c) => {
-    const catIdx = categories.findIndex((item) => item.slug === c.slug);
-    return [{ text: `${c.shortName} (${c.totalCount})`, callbackData: `c:${catIdx}:0` }];
-  });
-
-  const navRow: BotInlineButton[] = [];
-  if (page > 0) {
-    navRow.push({ text: '⬅️ Назад', callbackData: `cats:${page - 1}` });
-  }
-  navRow.push({ text: `${page + 1}/${totalPages}`, callbackData: 'noop' });
-  if (page < totalPages - 1) {
-    navRow.push({ text: 'Далее ➡️', callbackData: `cats:${page + 1}` });
-  }
-  keyboard.push(navRow);
-
-  if (miniAppUrl) {
-    keyboard.push([{ text: '📱 Смотреть весь каталог в Mini App', webAppUrl: miniAppUrl }]);
-  }
-
-  keyboard.push([
-    { text: '🛒 Корзина', callbackData: 'cart' },
-    { text: '🏠 Меню', callbackData: 'menu' },
-  ]);
-
-  return {
-    textHtml: linesHtml.join('\n'),
-    textPlain: linesPlain.join('\n'),
-    keyboard,
-    editMessage: true,
-  };
-}
-
-function buildCategoryProductsReply(
-  session: BotSession,
-  catIdx: number,
-  pageIndex: number
-): BotReply {
-  const { categories, products } = getCatalog();
-  const cat = categories[catIdx];
-  if (!cat) {
-    return buildCategoriesReply(0);
-  }
-
-  let catProducts = products.filter((p) => p.categorySlug === cat.slug);
-  if (session.inStockOnly) {
-    catProducts = catProducts.filter((p) => p.status === 'В наличии');
-  }
-
-  const perPage = 6;
-  const totalPages = Math.max(Math.ceil(catProducts.length / perPage), 1);
-  const page = Math.min(Math.max(pageIndex, 0), totalPages - 1);
-  const slice = catProducts.slice(page * perPage, page * perPage + perPage);
-
-  const filterLabel = session.inStockOnly ? 'Только в наличии' : 'Все товары';
-  const linesPlain: string[] = [
-    `${cat.name}`,
-    `Фильтр: ${filterLabel} · Найдено: ${catProducts.length} · Стр. ${page + 1}/${totalPages}`,
-    '',
-  ];
-  const linesHtml: string[] = [
-    `<b>${escapeHtml(cat.name)}</b>`,
-    `${filterLabel} · Позиций: <b>${catProducts.length}</b> · Стр. ${page + 1}/${totalPages}`,
-    '',
-  ];
-
-  const keyboard: BotInlineButton[][] = [
-    [
-      {
-        text: session.inStockOnly ? '✅ Фильтр: только в наличии' : '🔘 Показать все (перекл. наличие)',
-        callbackData: `tf:${catIdx}`,
-      },
-    ],
-  ];
-
-  if (slice.length === 0) {
-    linesPlain.push('В этой категории нет позиций по выбранному фильтру.');
-    linesHtml.push('В этой категории нет позиций по выбранному фильтру.');
-  } else {
-    slice.forEach((p, idx) => {
-      const num = page * perPage + idx + 1;
-      const statusIcon = p.status === 'В наличии' ? '✅' : '🕒';
-      linesPlain.push(
-        `${num}. ${p.name}\n   ${formatPrice(p.price)} ₽ · ${p.status} · код: ${p.code}`
-      );
-      linesHtml.push(
-        `${num}. ${escapeHtml(p.name)}\n   <b>${formatPrice(p.price)} ₽</b> · ${statusIcon} ${p.status} · <code>${escapeHtml(p.code)}</code>`
-      );
-      const shortTitle = p.name.length > 26 ? `${p.name.slice(0, 26)}…` : p.name;
-      keyboard.push([
-        {
-          text: `${num}. ${shortTitle} — ${formatPrice(p.price)} ₽`,
-          callbackData: `p:${p.id}:${catIdx}:${page}`,
-        },
-      ]);
-    });
-  }
-
-  const navRow: BotInlineButton[] = [];
-  if (page > 0) {
-    navRow.push({ text: '⬅️ Пред.', callbackData: `c:${catIdx}:${page - 1}` });
-  }
-  navRow.push({ text: `${page + 1}/${totalPages}`, callbackData: 'noop' });
-  if (page < totalPages - 1) {
-    navRow.push({ text: 'След. ➡️', callbackData: `c:${catIdx}:${page + 1}` });
-  }
-  keyboard.push(navRow);
-
-  const catMiniAppUrl = getMiniAppUrl(cat.slug);
-  if (catMiniAppUrl) {
-    keyboard.push([{ text: '📱 Открыть категорию в Mini App', webAppUrl: catMiniAppUrl }]);
-  }
-
-  keyboard.push([
-    { text: '↩️ Категории', callbackData: `cats:${Math.floor(catIdx / 5)}` },
-    { text: '🛒 Корзина', callbackData: 'cart' },
-  ]);
-
-  return {
-    textHtml: linesHtml.join('\n'),
-    textPlain: linesPlain.join('\n'),
-    keyboard,
-    editMessage: true,
-  };
-}
-
-function buildSearchReply(query: string, pageIndex: number): BotReply {
-  const { products } = getCatalog();
-  const cleanQuery = sanitizeText(query, 80);
-  const terms = cleanQuery.toLowerCase().split(/\s+/).filter(Boolean);
-  const miniAppUrl = getMiniAppUrl();
-
-  if (terms.length === 0) {
-    const keyboard: BotInlineButton[][] = [[{ text: '📦 Категории в чате', callbackData: 'cats:0' }]];
-    if (miniAppUrl) {
-      keyboard.push([{ text: '📱 Открыть Mini App каталог', webAppUrl: miniAppUrl }]);
-    }
-    return {
-      textHtml:
-        '<b>🔍 Поиск по каталогу</b>\n\nНапишите в чат название товара, бренд или артикул (например: <code>Ceresit CT 24</code>, <code>Knauf</code>, <code>SoundGuard</code> или <code>1-1-6-2</code>).',
-      textPlain:
-        'Поиск по каталогу.\nНапишите в чат название товара, бренд или артикул (например: Ceresit CT 24, Knauf, SoundGuard или 1-1-6-2).',
-      keyboard,
-    };
-  }
-
-  const matched = products.filter((p) => {
-    const hay = `${p.name} ${p.code} ${p.categoryName}`.toLowerCase();
-    return terms.every((t) => hay.includes(t));
-  });
-
-  if (matched.length === 0) {
-    return {
-      textHtml: `По запросу <b>«${escapeHtml(cleanQuery)}»</b> ничего не найдено.\n\nПопробуйте другое слово (например: <i>клей</i>, <i>затирка</i>, <i>пеноплэкс</i>, <i>валик</i>).`,
-      textPlain: `По запросу «${cleanQuery}» ничего не найдено. Попробуйте другое слово (например: клей, затирка, пеноплэкс, валик).`,
-      keyboard: [
-        [{ text: '📦 Все 15 категорий', callbackData: 'cats:0' }],
-        [{ text: '🏠 Главное меню', callbackData: 'menu' }],
-      ],
-    };
-  }
-
-  const perPage = 6;
-  const totalPages = Math.max(Math.ceil(matched.length / perPage), 1);
-  const page = Math.min(Math.max(pageIndex, 0), totalPages - 1);
-  const slice = matched.slice(page * perPage, page * perPage + perPage);
-
-  const linesPlain: string[] = [
-    `Результаты поиска: «${cleanQuery}» (${matched.length} поз., стр. ${page + 1}/${totalPages})`,
-    '',
-  ];
-  const linesHtml: string[] = [
-    `<b>🔍 Поиск: «${escapeHtml(cleanQuery)}»</b> — найдено <b>${matched.length}</b> (стр. ${page + 1}/${totalPages})`,
-    '',
-  ];
-
-  const keyboard: BotInlineButton[][] = [];
-  slice.forEach((p, idx) => {
-    const num = page * perPage + idx + 1;
-    const statusIcon = p.status === 'В наличии' ? '✅' : '🕒';
-    linesPlain.push(
-      `${num}. ${p.name}\n   ${formatPrice(p.price)} ₽ · ${p.status} · ${p.categoryName} · код: ${p.code}`
-    );
-    linesHtml.push(
-      `${num}. ${escapeHtml(p.name)}\n   <b>${formatPrice(p.price)} ₽</b> · ${statusIcon} ${p.status} · <code>${escapeHtml(p.code)}</code>`
-    );
-    const shortTitle = p.name.length > 26 ? `${p.name.slice(0, 26)}…` : p.name;
-    keyboard.push([
-      {
-        text: `${num}. ${shortTitle} — ${formatPrice(p.price)} ₽`,
-        callbackData: `ps:${p.id}:${page}`,
-      },
-    ]);
-  });
-
-  const navRow: BotInlineButton[] = [];
-  if (page > 0) {
-    navRow.push({ text: '⬅️ Пред.', callbackData: `sr:${page - 1}` });
-  }
-  navRow.push({ text: `${page + 1}/${totalPages}`, callbackData: 'noop' });
-  if (page < totalPages - 1) {
-    navRow.push({ text: 'След. ➡️', callbackData: `sr:${page + 1}` });
-  }
-  if (totalPages > 1) {
-    keyboard.push(navRow);
-  }
-  keyboard.push([
-    { text: '📦 Категории', callbackData: 'cats:0' },
-    { text: '🛒 Корзина', callbackData: 'cart' },
-  ]);
-
-  return {
-    textHtml: linesHtml.join('\n'),
-    textPlain: linesPlain.join('\n'),
-    keyboard,
-    editMessage: pageIndex > 0,
-  };
-}
-
-function buildProductCardReply(
-  session: BotSession,
-  productId: number,
-  backCallback: string
-): BotReply {
-  const { products } = getCatalog();
-  const product = products.find((p) => p.id === productId);
-  if (!product) {
-    return buildMainMenuReply(session);
-  }
-
-  const inCartQty = session.cart.get(product.code) || 0;
-  const statusIcon = product.status === 'В наличии' ? '✅' : '🕒';
+  const miniAppCartUrl = getMiniAppUrl(undefined, 'cart');
 
   const textPlain = [
-    product.name,
+    'Каталог и корзина доступны только в Mini App.',
     '',
-    `Категория: ${product.categoryName}`,
-    `Артикул: ${product.code}`,
-    `Наличие: ${product.status}`,
-    `Цена: ${formatPrice(product.price)} ₽`,
-    inCartQty > 0 ? `В корзине: ${inCartQty} шт. (${formatPrice(inCartQty * product.price)} ₽)` : '',
-  ]
-    .filter(Boolean)
-    .join('\n');
+    count > 0
+      ? `В вашей корзине Mini App сохранено ${count} шт. на сумму ${formatPrice(total)} ₽.`
+      : 'Откройте Mini App кнопкой ниже, чтобы выбрать товары и оформить заказ без регистрации.',
+  ].join('\n');
 
   const textHtml = [
-    `<b>${escapeHtml(product.name)}</b>`,
+    '<b>📱 Каталог и корзина работают только в Mini App</b>',
     '',
-    `📂 Категория: ${escapeHtml(product.categoryName)}`,
-    `🏷 Артикул: <code>${escapeHtml(product.code)}</code>`,
-    `📦 Наличие: ${statusIcon} ${product.status}`,
-    `💰 Цена: <b>${formatPrice(product.price)} ₽</b>`,
-    inCartQty > 0
-      ? `\n🛒 В корзине: <b>${inCartQty} шт.</b> (${formatPrice(inCartQty * product.price)} ₽)`
-      : '',
-  ]
-    .filter(Boolean)
-    .join('\n');
-
-  const keyboard: BotInlineButton[][] = [
-    inCartQty > 0
-      ? [
-          { text: '➖ 1', callbackData: `m:${product.id}:${backCallback}` },
-          { text: `${inCartQty} шт.`, callbackData: 'noop' },
-          { text: '➕ 1', callbackData: `a:${product.id}:${backCallback}` },
-          { text: '➕ 5', callbackData: `a5:${product.id}:${backCallback}` },
-        ]
-      : [
-          {
-            text: `➕ В корзину (${formatPrice(product.price)} ₽)`,
-            callbackData: `a:${product.id}:${backCallback}`,
-          },
-        ],
-    [
-      { text: '🛒 Корзина', callbackData: 'cart' },
-      { text: '↩️ К списку', callbackData: backCallback },
-    ],
-  ];
-
-  return {
-    textHtml,
-    textPlain,
-    keyboard,
-    editMessage: true,
-  };
-}
-
-function buildCartReply(session: BotSession): BotReply {
-  const { count, total, items } = getCartTotals(session);
-  const miniAppUrl = getMiniAppUrl();
-
-  if (count === 0) {
-    const keyboard: BotInlineButton[][] = [
-      [{ text: '📦 Каталог в чате', callbackData: 'cats:0' }],
-    ];
-    if (miniAppUrl) {
-      keyboard.push([{ text: '📱 Открыть Mini App каталог', webAppUrl: miniAppUrl }]);
-    }
-    keyboard.push([{ text: '🏠 Главное меню', callbackData: 'menu' }]);
-
-    return {
-      textHtml:
-        '<b>🛒 Корзина пуста</b>\n\nВыберите категорию в чате, напишите название товара или откройте Mini App каталог.',
-      textPlain:
-        'Корзина пуста.\nВыберите категорию в чате, напишите название товара или откройте Mini App каталог.',
-      keyboard,
-      editMessage: true,
-    };
-  }
-
-  const linesPlain: string[] = ['Ваша корзина:', ''];
-  const linesHtml: string[] = ['<b>🛒 Ваша корзина</b>', ''];
+    count > 0
+      ? `🛒 В вашей корзине Mini App сохранено <b>${count} шт.</b> на сумму <b>${formatPrice(total)} ₽</b>.`
+      : 'Откройте интерактивный Mini App кнопкой ниже — каталог, поиск и корзина находятся там.',
+  ].join('\n');
 
   const keyboard: BotInlineButton[][] = [];
-  items.slice(0, 8).forEach(({ product, qty }, idx) => {
-    const lineSum = product.price * qty;
-    linesPlain.push(
-      `${idx + 1}. ${product.name}\n   ${qty} × ${formatPrice(product.price)} ₽ = ${formatPrice(lineSum)} ₽ (код: ${product.code})`
-    );
-    linesHtml.push(
-      `${idx + 1}. ${escapeHtml(product.name)}\n   ${qty} × ${formatPrice(product.price)} ₽ = <b>${formatPrice(lineSum)} ₽</b>`
-    );
-    const shortTitle = product.name.length > 18 ? `${product.name.slice(0, 18)}…` : product.name;
-    keyboard.push([
-      { text: '➖', callbackData: `cm:${product.id}` },
-      { text: `${shortTitle} (${qty})`, callbackData: `p:${product.id}:0:0` },
-      { text: '➕', callbackData: `ca:${product.id}` },
-    ]);
-  });
-
-  if (items.length > 8) {
-    linesPlain.push(`\n...и ещё позиций: ${items.length - 8}`);
-    linesHtml.push(`\n<i>...и ещё позиций: ${items.length - 8}</i>`);
+  if (miniAppUrl) {
+    keyboard.push([{ text: '📱 Открыть каталог в Mini App', webAppUrl: miniAppUrl }]);
   }
-
-  linesPlain.push(`\nИтого: ${count} шт. на сумму ${formatPrice(total)} ₽`);
-  linesHtml.push(`\n<b>Итого: ${count} шт. · ${formatPrice(total)} ₽</b>`);
-
-  keyboard.push([{ text: `✅ Оформить заказ (${formatPrice(total)} ₽)`, callbackData: 'co' }]);
+  if (miniAppCartUrl) {
+    keyboard.push([
+      {
+        text: count > 0 ? `🛒 Корзина Mini App (${count})` : '🛒 Корзина Mini App',
+        webAppUrl: miniAppCartUrl,
+      },
+    ]);
+  }
   keyboard.push([
-    { text: '🗑 Очистить', callbackData: 'cart_clear' },
-    { text: '📦 Каталог', callbackData: 'cats:0' },
+    { text: '📋 Мои заказы', callbackData: 'orders' },
+    { text: '🏠 Главное меню', callbackData: 'menu' },
   ]);
 
-  return {
-    textHtml: linesHtml.join('\n'),
-    textPlain: linesPlain.join('\n'),
-    keyboard,
-    editMessage: true,
-  };
+  return { textHtml, textPlain, keyboard };
 }
 
 function buildOrdersHistoryReply(telegramUserId?: number): BotReply {
+  const miniAppUrl = getMiniAppUrl();
+  const buildKeyboard = (): BotInlineButton[][] => {
+    const kb: BotInlineButton[][] = [];
+    if (miniAppUrl) {
+      kb.push([{ text: '📱 Открыть каталог в Mini App', webAppUrl: miniAppUrl }]);
+    }
+    kb.push([{ text: '🏠 Главное меню', callbackData: 'menu' }]);
+    return kb;
+  };
+
   if (!telegramUserId) {
     return {
       textHtml:
-        '<b>📋 Мои заказы</b>\n\nВ Telegram-боте здесь отображаются заказы из чата и Mini App и их текущий статус сборки.',
+        '<b>📋 Мои заказы</b>\n\nВ Telegram-боте здесь отображаются заказы, оформленные в Mini App, и их текущий статус сборки.',
       textPlain:
-        'Мои заказы.\nВ Telegram-боте здесь отображаются заказы из чата и Mini App и их статус.',
-      keyboard: [
-        [{ text: '📦 Каталог в чате', callbackData: 'cats:0' }],
-        [{ text: '🏠 Главное меню', callbackData: 'menu' }],
-      ],
+        'Мои заказы.\nВ Telegram-боте здесь отображаются заказы из Mini App и их статус.',
+      keyboard: buildKeyboard(),
       editMessage: true,
     };
   }
@@ -597,10 +420,7 @@ function buildOrdersHistoryReply(telegramUserId?: number): BotReply {
     return {
       textHtml: '<b>📋 Мои заказы</b>\n\nУ вас пока нет оформленных заказов.',
       textPlain: 'Мои заказы.\nУ вас пока нет оформленных заказов.',
-      keyboard: [
-        [{ text: '📦 Каталог в чате', callbackData: 'cats:0' }],
-        [{ text: '🏠 Главное меню', callbackData: 'menu' }],
-      ],
+      keyboard: buildKeyboard(),
       editMessage: true,
     };
   }
@@ -622,40 +442,41 @@ function buildOrdersHistoryReply(telegramUserId?: number): BotReply {
   return {
     textHtml: linesHtml.join('\n').trim(),
     textPlain: linesPlain.join('\n').trim(),
-    keyboard: [
-      [{ text: '📦 Каталог в чате', callbackData: 'cats:0' }],
-      [{ text: '🏠 Главное меню', callbackData: 'menu' }],
-    ],
+    keyboard: buildKeyboard(),
     editMessage: true,
   };
 }
 
 function buildInfoReply(): BotReply {
   const miniAppUrl = getMiniAppUrl();
-  const keyboard: BotInlineButton[][] = [
-    [{ text: '📦 Каталог в чате', callbackData: 'cats:0' }],
-  ];
+  const miniAppCartUrl = getMiniAppUrl(undefined, 'cart');
+  const keyboard: BotInlineButton[][] = [];
   if (miniAppUrl) {
-    keyboard.push([{ text: '📱 Открыть Mini App каталог', webAppUrl: miniAppUrl }]);
+    keyboard.push([{ text: '📱 Открыть каталог в Mini App', webAppUrl: miniAppUrl }]);
+  }
+  if (miniAppCartUrl) {
+    keyboard.push([{ text: '🛒 Корзина Mini App', webAppUrl: miniAppCartUrl }]);
   }
   keyboard.push([{ text: '🏠 Главное меню', callbackData: 'menu' }]);
 
   return {
     textHtml: [
-      '<b>📍 СтройМаг 41КМ — условия и защита</b>',
+      '<b>📍 СтройМаг 41КМ — контакты, условия и защита</b>',
       '',
+      '• <b>Телефоны:</b> +7(916)366-94-42 · +7(903)541-59-93',
       '• <b>Самовывоз:</b> МКАД 41 км, строительный рынок (ежедневно 08:30–19:30)',
       '• <b>Доставка:</b> Москва и Московская область в день заказа или на следующий день',
       '• <b>Оплата:</b> наличные, карта при получении или безналичный расчёт',
       '',
-      '<b>Защита заказов, чата и Mini App:</b>',
+      '<b>Защита заказов и Mini App:</b>',
       '• Проверка криптографической подписи Telegram Mini App (HMAC-SHA256) и секрета Webhook',
       '• Цены и наличие сверяются строго по серверному прайсу',
       '• Ограничение частоты запросов и проверка контактов',
     ].join('\n'),
     textPlain: [
-      'СтройМаг 41КМ — условия и защита',
+      'СтройМаг 41КМ — контакты, условия и защита',
       '',
+      '• Телефоны: +7(916)366-94-42 · +7(903)541-59-93',
       '• Самовывоз: МКАД 41 км, строительный рынок (08:30–19:30)',
       '• Доставка: Москва и МО в день заказа или на следующий день',
       '• Оплата: наличные, карта при получении, безналичный расчёт',
@@ -698,7 +519,6 @@ async function handleBotInteraction(params: {
     }
 
     if (cb === 'menu') {
-      session.checkoutStep = 'none';
       return { ...buildMainMenuReply(session), editMessage: true };
     }
 
@@ -713,13 +533,13 @@ async function handleBotInteraction(params: {
           '',
           'Сейчас приложение запущено на закрытом тестовом адресе AI Studio (авторизация Google блокирует открытие внутри Telegram ошибкой 401).',
           '',
-          'После публикации (кнопка <b>Publish</b>) адрес станет публичным, и Mini App заработает автоматически. А весь каталог из 15 категорий (2 161 товар) уже работает прямо здесь в чате:',
+          'После публикации (кнопка <b>Publish</b>) адрес станет публичным, и каталог с корзиной в Mini App заработают автоматически.',
         ].join('\n'),
         textPlain:
-          'Mini App откроется после публикации (Publish) — сейчас тестовый сервер закрыт авторизацией Google. Весь каталог уже работает прямо в чате.',
+          'Mini App откроется после публикации (Publish) — сейчас тестовый сервер закрыт авторизацией Google.',
         keyboard: [
-          [{ text: '📦 Каталог в чате (15 категорий)', callbackData: 'cats:0' }],
-          [{ text: '🔍 Поиск товара', callbackData: 'search_hint' }],
+          [{ text: '📋 Мои заказы', callbackData: 'orders' }],
+          [{ text: '📍 Контакты и доставка', callbackData: 'info' }],
           [{ text: '🏠 Главное меню', callbackData: 'menu' }],
         ],
         editMessage: true,
@@ -730,338 +550,29 @@ async function handleBotInteraction(params: {
       return buildOrdersHistoryReply(params.telegramUserId);
     }
 
-    if (cb === 'search_hint') {
-      session.checkoutStep = 'none';
-      return buildSearchReply('', 0);
-    }
-
-    if (cb.startsWith('cats:')) {
-      session.checkoutStep = 'none';
-      const page = Number.parseInt(cb.slice(5), 10) || 0;
-      return buildCategoriesReply(page);
-    }
-
-    if (cb.startsWith('tf:')) {
-      const catIdx = Number.parseInt(cb.slice(3), 10) || 0;
-      session.inStockOnly = !session.inStockOnly;
-      const reply = buildCategoryProductsReply(session, catIdx, 0);
-      reply.toastText = session.inStockOnly ? 'Показаны только товары в наличии' : 'Показаны все товары';
-      return reply;
-    }
-
-    if (cb.startsWith('c:')) {
-      session.checkoutStep = 'none';
-      const [, catIdxStr, pageStr] = cb.split(':');
-      const catIdx = Number.parseInt(catIdxStr, 10) || 0;
-      const page = Number.parseInt(pageStr, 10) || 0;
-      return buildCategoryProductsReply(session, catIdx, page);
-    }
-
-    if (cb.startsWith('sr:')) {
-      const page = Number.parseInt(cb.slice(3), 10) || 0;
-      return buildSearchReply(session.lastSearchQuery, page);
-    }
-
-    if (cb.startsWith('p:')) {
-      const [, prodIdStr, catIdxStr, pageStr] = cb.split(':');
-      const prodId = Number.parseInt(prodIdStr, 10);
-      const backCb = `c:${Number.parseInt(catIdxStr, 10) || 0}:${Number.parseInt(pageStr, 10) || 0}`;
-      return buildProductCardReply(session, prodId, backCb);
-    }
-
-    if (cb === 'ps:' || cb.startsWith('ps:')) {
-      const [, prodIdStr, pageStr] = cb.split(':');
-      const prodId = Number.parseInt(prodIdStr, 10);
-      const backCb = `sr:${Number.parseInt(pageStr, 10) || 0}`;
-      return buildProductCardReply(session, prodId, backCb);
-    }
-
-    if (cb.startsWith('a5:') || cb.startsWith('a:') || cb.startsWith('m:')) {
-      const isAdd5 = cb.startsWith('a5:');
-      const isMinus = cb.startsWith('m:');
-      const rest = isAdd5 ? cb.slice(3) : cb.slice(2);
-      const firstColon = rest.indexOf(':');
-      const prodIdStr = firstColon >= 0 ? rest.slice(0, firstColon) : rest;
-      const backCb = firstColon >= 0 ? rest.slice(firstColon + 1) : 'cats:0';
-      const prodId = Number.parseInt(prodIdStr, 10);
-      const { products } = getCatalog();
-      const product = products.find((p) => p.id === prodId);
-
-      if (product) {
-        const prevQty = session.cart.get(product.code) || 0;
-        const delta = isMinus ? -1 : isAdd5 ? 5 : 1;
-        const nextQty = Math.min(Math.max(prevQty + delta, 0), 500);
-        if (nextQty === 0) {
-          session.cart.delete(product.code);
-        } else {
-          session.cart.set(product.code, nextQty);
-        }
-        const reply = buildProductCardReply(session, prodId, backCb);
-        reply.toastText = isMinus
-          ? `Количество: ${nextQty} шт.`
-          : `В корзине: ${product.name.slice(0, 24)} (${nextQty} шт.)`;
-        return reply;
-      }
-    }
-
-    if (cb === 'cart') {
-      session.checkoutStep = 'none';
-      return buildCartReply(session);
-    }
-
-    if (cb === 'cart_clear') {
-      session.cart.clear();
-      return { ...buildCartReply(session), toastText: 'Корзина очищена' };
-    }
-
-    if (cb.startsWith('ca:') || cb.startsWith('cm:')) {
-      const prodId = Number.parseInt(cb.slice(3), 10);
-      const { products } = getCatalog();
-      const product = products.find((p) => p.id === prodId);
-      if (product) {
-        const prev = session.cart.get(product.code) || 0;
-        const next = cb.startsWith('ca:') ? Math.min(prev + 1, 500) : Math.max(prev - 1, 0);
-        if (next === 0) {
-          session.cart.delete(product.code);
-        } else {
-          session.cart.set(product.code, next);
-        }
-      }
-      return buildCartReply(session);
-    }
-
-    if (cb === 'co') {
-      const { count } = getCartTotals(session);
-      if (count === 0) {
-        return buildCartReply(session);
-      }
-      session.checkoutStep = 'delivery_method';
-      return {
-        textHtml:
-          '<b>🚚 Способ получения заказа</b>\n\nВыберите самовывоз со склада (МКАД 41 км) или доставку по Москве и МО:',
-        textPlain:
-          'Выберите способ получения заказа: самовывоз (МКАД 41 км) или доставка по Москве и МО.',
-        keyboard: [
-          [{ text: '🏭 Самовывоз (МКАД 41 км)', callbackData: 'co_p' }],
-          [{ text: '🚚 Доставка на объект', callbackData: 'co_d' }],
-          [{ text: '↩️ Вернуться в корзину', callbackData: 'cart' }],
-        ],
-        editMessage: true,
-      };
-    }
-
-    if (cb === 'co_p' || cb === 'co_d') {
-      session.deliveryMethod = cb === 'co_d' ? 'delivery' : 'pickup';
-      session.checkoutStep = 'contact';
-      return {
-        textHtml:
-          '<b>👤 Контактные данные</b>\n\nОтправьте одним сообщением ваше <b>имя и телефон</b>.\nНапример: <code>Алексей, +7 926 555-12-34</code>',
-        textPlain:
-          'Отправьте одним сообщением ваше имя и телефон.\nНапример: Алексей, +7 926 555-12-34',
-        keyboard: [[{ text: '❌ Отменить оформление', callbackData: 'cart' }]],
-        editMessage: true,
-      };
-    }
+    return buildMiniAppRedirectReply(session);
   }
 
   const rawText = sanitizeText(params.text || '', 300);
   const lower = rawText.toLowerCase();
 
   if (lower === '/start' || lower === 'меню' || lower === '/menu') {
-    session.checkoutStep = 'none';
     return buildMainMenuReply(session);
   }
 
-  if (lower === '/catalog' || lower === 'каталог') {
-    session.checkoutStep = 'none';
-    const reply = buildCategoriesReply(0);
-    reply.editMessage = false;
-    return reply;
-  }
-
-  if (lower === '/cart' || lower === 'корзина') {
-    session.checkoutStep = 'none';
-    const reply = buildCartReply(session);
-    reply.editMessage = false;
-    return reply;
-  }
-
   if (lower === '/orders' || lower === 'заказы') {
-    session.checkoutStep = 'none';
     const reply = buildOrdersHistoryReply(params.telegramUserId);
     reply.editMessage = false;
     return reply;
   }
 
-  if (lower === '/help' || lower === 'помощь') {
+  if (lower === '/help' || lower === 'помощь' || lower === 'контакты') {
     const reply = buildInfoReply();
     reply.editMessage = false;
     return reply;
   }
 
-  if (lower === '/search') {
-    session.checkoutStep = 'none';
-    return buildSearchReply('', 0);
-  }
-
-  if (lower.startsWith('/search ')) {
-    session.checkoutStep = 'none';
-    const q = rawText.slice(8).trim();
-    session.lastSearchQuery = q;
-    return buildSearchReply(q, 0);
-  }
-
-  if (session.checkoutStep === 'contact') {
-    const parts = rawText
-      .split(/[,;\n]/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    let name = parts[0] || '';
-    let phoneRaw = parts[1] || '';
-
-    if (!phoneRaw) {
-      const phoneMatch = rawText.match(/(\+?\d[\d\s\-()]{8,20}\d)/);
-      if (phoneMatch) {
-        phoneRaw = phoneMatch[1];
-        name = rawText.replace(phoneMatch[1], '').replace(/[,;]/g, ' ').trim();
-      }
-    }
-
-    const validPhone = sanitizePhone(phoneRaw);
-    if (name.length < 2 || !validPhone) {
-      return {
-        textHtml:
-          '⚠️ Не удалось распознать имя и телефон.\nУкажите имя и номер (от 10 цифр), например: <code>Иван, +7 999 123-45-67</code>',
-        textPlain:
-          'Укажите имя и номер телефона (от 10 цифр), например: Иван, +7 999 123-45-67',
-        keyboard: [[{ text: '❌ Отменить оформление', callbackData: 'cart' }]],
-      };
-    }
-
-    session.customerName = name;
-    session.phone = validPhone;
-
-    if (session.deliveryMethod === 'delivery') {
-      session.checkoutStep = 'address';
-      return {
-        textHtml:
-          '<b>📍 Адрес доставки</b>\n\nНапишите адрес доставки (город/улица/дом/ориентир):',
-        textPlain: 'Напишите адрес доставки (город/улица/дом/ориентир):',
-        keyboard: [[{ text: '❌ Отменить оформление', callbackData: 'cart' }]],
-      };
-    }
-
-    const items = Array.from(session.cart.entries()).map(([code, quantity]) => ({ code, quantity }));
-    const created = createStoreOrder({
-      items,
-      customerName: session.customerName,
-      phone: session.phone,
-      deliveryMethod: 'pickup',
-      source: params.source,
-      telegramUserId: params.telegramUserId,
-      telegramUsername: params.telegramUsername,
-      telegramVerified: params.source === 'telegram_bot',
-    });
-
-    session.checkoutStep = 'none';
-    if (!created.ok) {
-      return {
-        textHtml: `⚠️ ${escapeHtml(created.error)}`,
-        textPlain: created.error,
-        keyboard: [[{ text: '🛒 Вернуться в корзину', callbackData: 'cart' }]],
-      };
-    }
-
-    session.cart.clear();
-    return {
-      orderId: created.order.id,
-      textHtml: [
-        `<b>✅ Заказ #${escapeHtml(created.order.id)} принят!</b>`,
-        '',
-        `👤 Получатель: ${escapeHtml(created.order.customerName)}`,
-        `📞 Телефон: ${escapeHtml(created.order.phone)}`,
-        `🏭 Способ: ${escapeHtml(created.order.address)}`,
-        `📦 Позиций: ${created.order.totalUnits} шт. на сумму <b>${formatPrice(created.order.totalAmount)} ₽</b>`,
-        '',
-        'Менеджер свяжется с вами для подтверждения резерва на складе.',
-      ].join('\n'),
-      textPlain: [
-        `Заказ #${created.order.id} принят!`,
-        `Получатель: ${created.order.customerName}`,
-        `Телефон: ${created.order.phone}`,
-        `Способ: ${created.order.address}`,
-        `Позиций: ${created.order.totalUnits} шт. на сумму ${formatPrice(created.order.totalAmount)} ₽`,
-      ].join('\n'),
-      keyboard: [
-        [{ text: '📋 Мои заказы', callbackData: 'orders' }],
-        [{ text: '📦 Новый заказ в каталоге', callbackData: 'cats:0' }],
-        [{ text: '🏠 Главное меню', callbackData: 'menu' }],
-      ],
-    };
-  }
-
-  if (session.checkoutStep === 'address') {
-    const address = sanitizeText(rawText, 200);
-    if (address.length < 5) {
-      return {
-        textHtml: '⚠️ Укажите более подробный адрес доставки (минимум 5 символов).',
-        textPlain: 'Укажите более подробный адрес доставки (минимум 5 символов).',
-        keyboard: [[{ text: '❌ Отменить оформление', callbackData: 'cart' }]],
-      };
-    }
-
-    const items = Array.from(session.cart.entries()).map(([code, quantity]) => ({ code, quantity }));
-    const created = createStoreOrder({
-      items,
-      customerName: session.customerName,
-      phone: session.phone,
-      deliveryMethod: 'delivery',
-      address,
-      source: params.source,
-      telegramUserId: params.telegramUserId,
-      telegramUsername: params.telegramUsername,
-      telegramVerified: params.source === 'telegram_bot',
-    });
-
-    session.checkoutStep = 'none';
-    if (!created.ok) {
-      return {
-        textHtml: `⚠️ ${escapeHtml(created.error)}`,
-        textPlain: created.error,
-        keyboard: [[{ text: '🛒 Вернуться в корзину', callbackData: 'cart' }]],
-      };
-    }
-
-    session.cart.clear();
-    return {
-      orderId: created.order.id,
-      textHtml: [
-        `<b>✅ Заказ #${escapeHtml(created.order.id)} принят!</b>`,
-        '',
-        `👤 Получатель: ${escapeHtml(created.order.customerName)}`,
-        `📞 Телефон: ${escapeHtml(created.order.phone)}`,
-        `🚚 Доставка: ${escapeHtml(created.order.address)}`,
-        `📦 Позиций: ${created.order.totalUnits} шт. на сумму <b>${formatPrice(created.order.totalAmount)} ₽</b>`,
-        '',
-        'Менеджер свяжется с вами для уточнения времени доставки.',
-      ].join('\n'),
-      textPlain: [
-        `Заказ #${created.order.id} принят!`,
-        `Получатель: ${created.order.customerName}`,
-        `Телефон: ${created.order.phone}`,
-        `Доставка: ${created.order.address}`,
-        `Позиций: ${created.order.totalUnits} шт. на сумму ${formatPrice(created.order.totalAmount)} ₽`,
-      ].join('\n'),
-      keyboard: [
-        [{ text: '📋 Мои заказы', callbackData: 'orders' }],
-        [{ text: '📦 Новый заказ в каталоге', callbackData: 'cats:0' }],
-        [{ text: '🏠 Главное меню', callbackData: 'menu' }],
-      ],
-    };
-  }
-
-  session.lastSearchQuery = rawText;
-  return buildSearchReply(rawText, 0);
+  return buildMiniAppRedirectReply(session);
 }
 
 export async function simulateBotStep(params: {
@@ -1069,7 +580,8 @@ export async function simulateBotStep(params: {
   text?: string;
   callbackData?: string;
 }): Promise<BotSimulateResponse> {
-  const safeSessionId = `sim:${sanitizeText(params.sessionId, 64) || 'default'}`;
+  const rawId = sanitizeText(params.sessionId, 64).replace(/[^a-zA-Z0-9_-]/g, '');
+  const safeSessionId = `sim:${rawId || 'default'}`;
   const session = getOrCreateSession(safeSessionId);
 
   if (params.text) {
@@ -1120,6 +632,7 @@ export async function simulateBotStep(params: {
     session.simHistory = session.simHistory.slice(-30);
   }
 
+  persistSessionsNow();
   const totals = getCartTotals(session);
   return {
     messages: session.simHistory.slice(-24),
@@ -1127,6 +640,72 @@ export async function simulateBotStep(params: {
     cartTotal: totals.total,
     lastOrderId: reply.orderId,
   };
+}
+
+export function getSimulatorHistory(sessionId: string): BotSimulateResponse {
+  const safeSessionId = normalizeSimSessionKey(sessionId);
+  const session = getOrCreateSession(safeSessionId);
+  const totals = getCartTotals(session);
+  return {
+    messages: session.simHistory.slice(-24),
+    cartCount: totals.count,
+    cartTotal: totals.total,
+  };
+}
+
+export function normalizeSimSessionKey(sessionId: string): string {
+  const rawId = sanitizeText(sessionId, 64).replace(/[^a-zA-Z0-9_-]/g, '');
+  return `sim:${rawId || 'default'}`;
+}
+
+export function getSessionCartSnapshot(sessionKey: string): ServerCartResponse {
+  const session = getOrCreateSession(sessionKey);
+  const { items, count, total } = getCartTotals(session);
+  const mapped: CartItem[] = items.map(({ product, qty }) => ({
+    product,
+    quantity: qty,
+    addedVia: session.cartSources.get(product.code) || 'miniapp',
+  }));
+  return {
+    items: mapped,
+    totalUnits: count,
+    totalAmount: total,
+  };
+}
+
+export function mutateSessionCartItem(
+  sessionKey: string,
+  code: string,
+  update: { delta?: number; quantity?: number },
+  via: 'miniapp' | 'chat' = 'miniapp'
+): { ok: true; cart: ServerCartResponse } | { ok: false; error: string } {
+  if (!isValidSkuCode(code)) {
+    return { ok: false, error: 'Некорректный артикул товара.' };
+  }
+  const { byCode } = getCatalog();
+  if (!byCode.has(code)) {
+    return { ok: false, error: 'Товар с таким артикулом не найден в каталоге.' };
+  }
+
+  const session = getOrCreateSession(sessionKey);
+  const prevQty = session.cart.get(code) || 0;
+  let nextQty = prevQty;
+  if (typeof update.quantity === 'number' && Number.isFinite(update.quantity)) {
+    nextQty = Math.trunc(update.quantity);
+  } else if (typeof update.delta === 'number' && Number.isFinite(update.delta)) {
+    nextQty = prevQty + Math.trunc(update.delta);
+  }
+  setCartItemQuantity(session, code, nextQty, via);
+  persistSessionsNow();
+  return { ok: true, cart: getSessionCartSnapshot(sessionKey) };
+}
+
+export function clearSessionCart(sessionKey: string): ServerCartResponse {
+  const session = getOrCreateSession(sessionKey);
+  session.cart.clear();
+  session.cartSources.clear();
+  persistSessionsNow();
+  return getSessionCartSnapshot(sessionKey);
 }
 
 // ============================================================================
@@ -1165,6 +744,9 @@ let stopPollingRequested = false;
 function getBotToken(): string {
   const token = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
   if (!token || token === 'MY_TELEGRAM_BOT_TOKEN') {
+    return '';
+  }
+  if (!/^\d{6,15}:[A-Za-z0-9_-]{20,64}$/.test(token)) {
     return '';
   }
   return token;
@@ -1246,14 +828,19 @@ export async function notifyTelegramMiniAppOrder(order: StoreOrder): Promise<voi
     lines.push(`<i>...и ещё позиций: ${order.items.length - 8}</i>`);
   }
 
+  const miniAppUrl = getMiniAppUrl();
+  const receiptKeyboard: BotInlineButton[][] = [
+    [{ text: '📋 Мои заказы', callbackData: 'orders' }],
+  ];
+  if (miniAppUrl) {
+    receiptKeyboard.push([{ text: '📱 Открыть каталог в Mini App', webAppUrl: miniAppUrl }]);
+  }
+
   await callTelegramApi('sendMessage', {
     chat_id: order.telegramUserId,
     text: lines.join('\n'),
     parse_mode: 'HTML',
-    reply_markup: toTelegramMarkup([
-      [{ text: '📋 Мои заказы', callbackData: 'orders' }],
-      [{ text: '📦 Каталог в чате', callbackData: 'cats:0' }],
-    ]),
+    reply_markup: toTelegramMarkup(receiptKeyboard),
   });
 }
 
@@ -1350,12 +937,9 @@ async function checkPublicMiniAppReachability(): Promise<void> {
 async function configureBotCommandsAndMenu(): Promise<void> {
   await callTelegramApi('setMyCommands', {
     commands: [
-      { command: 'start', description: 'Главное меню (чат и Mini App)' },
-      { command: 'catalog', description: 'Каталог в чате (15 категорий)' },
-      { command: 'search', description: 'Поиск по названию или коду' },
-      { command: 'cart', description: 'Корзина и оформление заказа' },
+      { command: 'start', description: 'Главное меню и запуск Mini App' },
       { command: 'orders', description: 'Мои заказы и статусы' },
-      { command: 'help', description: 'Доставка, самовывоз и помощь' },
+      { command: 'help', description: 'Контакты, доставка и самовывоз' },
     ],
   });
 
@@ -1456,7 +1040,7 @@ export async function startTelegramBotTransport(): Promise<void> {
   recordSecurityEvent(
     'telegram',
     'info',
-    `Telegram-бот @${runtimeState.botUsername} запущен (чат-каталог + Mini App).`
+    `Telegram-бот @${runtimeState.botUsername} запущен (запуск Mini App и заказы).`
   );
   void runPollingLoop();
 }
@@ -1527,4 +1111,9 @@ export function getBotConnectionStatus(): BotConnectionStatus {
 
 export function stopTelegramBotTransport(): void {
   stopPollingRequested = true;
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  persistSessionsNow();
 }

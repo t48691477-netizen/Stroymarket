@@ -40,3 +40,9 @@ export function getInitialMiniAppCategory(): string {
   const params = new URLSearchParams(window.location.search);
   return params.get('cat') || 'all';
 }
+
+export function getInitialMiniAppView(): 'catalog' | 'cart' {
+  if (typeof window === 'undefined') return 'catalog';
+  const params = new URLSearchParams(window.location.search);
+  return params.get('view') === 'cart' ? 'cart' : 'catalog';
+}
