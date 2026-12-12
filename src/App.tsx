@@ -8,6 +8,7 @@ import {
   Send,
   ShieldCheck,
   ShoppingCart,
+  Sparkles,
   X,
 } from 'lucide-react';
 import type { CartItem, CategoryMeta, Product, ServerCartResponse } from '../shared/types';
@@ -19,12 +20,13 @@ import {
   isLaunchedAsMiniApp,
 } from './lib/telegram';
 import { AdminConsoleView } from './components/AdminConsoleView';
+import { AssistantEmbedView } from './components/AssistantEmbedView';
 import { BotSimulatorView } from './components/BotSimulatorView';
 import { StroymagLogoMark } from './components/CategoryArtwork';
 import { MiniAppCartSheet } from './components/MiniAppCartSheet';
 import { MiniAppCatalog } from './components/MiniAppCatalog';
 
-type ActiveTab = 'miniapp' | 'bot' | 'admin';
+type ActiveTab = 'miniapp' | 'bot' | 'assistant' | 'admin';
 
 const SIM_SID_KEY = 'stroymag_sim_sid';
 const CART_CACHE_KEY = 'stroymag_cart_v1';
@@ -88,7 +90,9 @@ function loadSavedUiState(): { tab: ActiveTab; category: string; search: string 
         search?: string;
       };
       const tab: ActiveTab =
-        parsed.tab === 'bot' || parsed.tab === 'admin' ? parsed.tab : 'miniapp';
+        parsed.tab === 'bot' || parsed.tab === 'assistant' || parsed.tab === 'admin'
+          ? parsed.tab
+          : 'miniapp';
       const category =
         urlCat !== 'all'
           ? urlCat
@@ -460,6 +464,17 @@ export default function App() {
                 </button>
                 <button
                   type="button"
+                  onClick={() => setActiveTab('assistant')}
+                  className={`min-h-[38px] px-3.5 rounded-md text-xs lg:text-sm font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                    activeTab === 'assistant'
+                      ? 'bg-black/20 text-white'
+                      : 'text-white/90 hover:bg-white/10'
+                  }`}
+                >
+                  ИИ-ассистент
+                </button>
+                <button
+                  type="button"
                   onClick={() => setActiveTab('admin')}
                   className={`min-h-[38px] px-3.5 rounded-md text-xs lg:text-sm font-semibold whitespace-nowrap transition-colors cursor-pointer ${
                     activeTab === 'admin'
@@ -626,6 +641,7 @@ export default function App() {
             onCartSynced={refreshCartFromServer}
           />
         )}
+        {activeTab === 'assistant' && <AssistantEmbedView />}
         {activeTab === 'admin' && (
           <AdminConsoleView
             adminToken={adminToken}
@@ -654,7 +670,7 @@ export default function App() {
       {/* Mobile Bottom Navigation Bar */}
       <nav
         aria-label="Мобильная навигация"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-white border-t border-[#E5E7EB] grid grid-cols-3"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-white border-t border-[#E5E7EB] grid grid-cols-4"
       >
         <button
           type="button"
@@ -675,6 +691,16 @@ export default function App() {
         >
           <Bot className="w-5 h-5" />
           <span>TG-бот</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('assistant')}
+          className={`flex flex-col items-center justify-center gap-1 text-[11px] font-bold cursor-pointer ${
+            activeTab === 'assistant' ? 'text-[#CE3804]' : 'text-[#6B7280]'
+          }`}
+        >
+          <Sparkles className="w-5 h-5" />
+          <span>ИИ-чат</span>
         </button>
         <button
           type="button"

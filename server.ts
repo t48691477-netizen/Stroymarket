@@ -3,6 +3,7 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createAssistantRouter } from './ai-assistant/src/router.ts';
 import { getCatalog, queryProducts } from './server/catalog.ts';
 import {
   claimFirstRunAdminPasscode,
@@ -74,6 +75,7 @@ async function bootstrapServer() {
   });
 
   app.use('/api', generalApiLimiter);
+  app.use(createAssistantRouter());
 
   // ========================================================================
   // Telegram Bot & Mini App Catalog Routes
