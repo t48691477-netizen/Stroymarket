@@ -1,0 +1,8 @@
+{
+  "name": "СтройМаг 41КМ — TG-бот и каталог стройматериалов",
+  "description": "Защищённый Telegram-бот, Mini App и веб-каталог магазина стройматериалов по 15 профильным категориям и 2 161 позиции.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
